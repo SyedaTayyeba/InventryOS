@@ -1,0 +1,121 @@
+version: "3.8"
+
+# Local/staging orchestration for the full stack. For real production, run
+# migrations and `queue:work` as a managed process (systemd/ECS/k8s) rather
+# than docker-compose directly, and put MySQL/Redis on managed services
+# instead of containers — see README "Production notes" below.
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - storage_data:/var/www/html/storage/app
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks: [inventoryos]
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8000}:80"
+    volumes:
+      - ./docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      # Assumes nginx runs on the same host/checkout as `app`, sharing the
+      # repo's public/ directory directly. Fine for a single-host docker-compose
+      # deploy. If `app` and `nginx` ever run on different hosts (e.g. app
+      # replicas behind a real load balancer), replace this with a shared
+      # volume populated by the app image at build/start time instead.
+      - ./public:/var/www/html/public:ro
+    depends_on: [app]
+    networks: [inventoryos]
+
+  # One-off migration runner — NOT part of the default `docker compose up`.
+  # Run explicitly on deploy: `docker compose run --rm migrate`. Deliberately
+  # not auto-run inside the `app` container's startup, since multiple `app`
+  # replicas all racing to run migrations on boot is a real production bug.
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file: .env
+    command: php artisan migrate --force
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks: [inventoryos]
+    profiles: ["tools"]
+
+  # Processes queued jobs — currently LowStockAlert/ResetPasswordNotification
+  # emails. `--tries=3` retries transient failures (e.g. mail server hiccup)
+  # before a job lands in failed_jobs for manual inspection.
+  queue-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    command: php artisan queue:work redis --sleep=3 --tries=3 --max-time=3600
+    volumes:
+      - storage_data:/var/www/html/storage/app
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks: [inventoryos]
+
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${DB_DATABASE:-inventoryos}
+      MYSQL_USER: ${DB_USERNAME:-inventoryos}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?set DB_ROOT_PASSWORD in .env}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    ports:
+      - "3306:3306" # remove in real production — only needed for local psql/GUI access
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${DB_ROOT_PASSWORD}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [inventoryos]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    networks: [inventoryos]
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${FRONTEND_API_URL:-http://localhost:8000/api}
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-5173}:80"
+    depends_on: [nginx]
+    networks: [inventoryos]
+
+networks:
+  inventoryos:
+    driver: bridge
+
+volumes:
+  mysql_data:
+  redis_data:
+  storage_data:
