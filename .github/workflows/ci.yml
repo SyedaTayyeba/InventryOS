@@ -95,7 +95,7 @@ jobs:
           DB_TEST_USERNAME: root
           DB_TEST_PASSWORD: ""
           REDIS_HOST: 127.0.0.1
-        run: php artisan test --parallel
+        run: php artisan test 
 
       - name: PHP syntax lint (belt-and-braces on top of the test suite)
         run: |
